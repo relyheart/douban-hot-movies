@@ -58,11 +58,6 @@ pip install -r requirements.txt pyinstaller
 pyinstaller --noconfirm --clean --windowed --onefile --name DoubanHotMovies --icon assets\app.ico src\main.py
 ```
 
-## 发布到 Releases
-
-1. 将代码推送到 GitHub 仓库；
-2. 在仓库页选择 **Releases → Draft a new release**，新建标签（如 `v1.0.0`）；
-3. 将 `dist\DoubanHotMovies.exe` 作为附件上传并发布。
 
 ## 反爬与异常处理方案
 
