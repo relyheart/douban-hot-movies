@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 
 from ..models.movie import Movie, MovieDetail
 from ..utils import constants
-from .workers import DetailWorker, PosterWorker
+from .workers import DetailWorker, PosterWorker, release_worker
 
 
 def _rating_text(rating: float, count: int) -> str:
@@ -119,7 +119,7 @@ class DetailDialog(QDialog):
 
     def _track(self, worker: QThread) -> None:
         self._workers.append(worker)
-        # 注意：自定义信号可能携带参数，lambda 需吞掉信号实参
+        # QThread 内建 finished 信号（线程真正结束后才触发）负责清理
         worker.finished.connect(lambda *args, w=worker: self._untrack(w))
         worker.start()
 
@@ -153,7 +153,7 @@ class DetailDialog(QDialog):
     def _load_detail(self, movie_id: str) -> None:
         self.intro_browser.setPlainText("正在加载详情…")
         worker = DetailWorker(movie_id, self)
-        worker.finished.connect(self._fill_detail)
+        worker.succeeded.connect(self._fill_detail)
         worker.failed.connect(self._on_detail_failed)
         self._track(worker)
 
@@ -164,7 +164,12 @@ class DetailDialog(QDialog):
     # ---------------------------------------------------------------- 关闭
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt 命名约定)
+        # 与主窗口一致：绝不 terminate() 运行中的线程，改为后台自毁
         for worker in list(self._workers):
-            worker.terminate()
-            worker.wait(1000)
+            worker.requestInterruption()
+            if worker.wait(2000):
+                worker.deleteLater()
+            else:
+                release_worker(worker)
+        self._workers.clear()
         super().closeEvent(event)

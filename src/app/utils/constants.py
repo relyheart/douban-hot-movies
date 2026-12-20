@@ -7,7 +7,6 @@ ORG_NAME = "DoubanHotMovies"
 
 # 豆瓣无公开 API，以下为网页端实际使用（2026-12 实测可用）的数据入口。
 NOWPLAYING_URL = "https://movie.douban.com/cinema/nowplaying/{city_id}/"
-SUGGEST_URL = "https://movie.douban.com/j/subject_suggest?q={keyword}"
 DETAIL_API_URL = "https://m.douban.com/rexxar/api/v2/movie/{movie_id}"
 
 # 城市列表内嵌在热映页 #cities-list 中，无需单独接口。
@@ -36,6 +35,10 @@ REFERER_MOBILE_SUBJECT = "https://m.douban.com/movie/subject/{movie_id}/"
 REQUEST_TIMEOUT = 10  # 秒
 MAX_RETRIES = 3
 RETRY_BACKOFF = 1.5  # 退避基数（秒），第 n 次重试等待 n * RETRY_BACKOFF
+
+# 海报下载：单张超时更短、重试更少，避免一张图卡住整个网格
+POSTER_TIMEOUT = 8  # 秒
+POSTER_RETRIES = 2
 
 POSTER_WIDTH = 120
 POSTER_HEIGHT = 180

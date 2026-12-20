@@ -84,21 +84,32 @@ def parse_cities(page_html: str) -> list[City]:
 
 # ---------------------------------------------------------------- 热映列表
 
-_LIST_ITEM_RE = re.compile(
-    r'<li[^>]*class="list-item"[^>]*data-subject="(?P<sid>\d+)"[^>]*>(?P<body>.*?)'
-    r'(?:<li[^>]*class="list-item"|</ul>)',
-    re.S,
-)
-_IMG_SRC_RE = re.compile(r'<img[^>]*\ssrc="([^"]+)"', re.S)
+# 匹配所有携带 data-subject 的 <li>：可见项 class="list-item"，
+# 「显示全部影片」折叠区的隐藏项 class="list-item hidden"，两者都要收进来。
+_ITEM_TAG_RE = re.compile(r'<li\b[^>]*\bdata-subject="(?P<sid>\d+)"[^>]*>')
+_IMG_SRC_RE = re.compile(r'<img[^>]*\s(?:data-)?src="([^"]+)"', re.S)
 
 
 def parse_nowplaying(page_html: str) -> list[Movie]:
-    """解析「正在热映」电影列表。"""
+    """解析「正在热映」电影列表（含「显示全部影片」折叠区，排除「即将上映」）。"""
+    # 只取 #nowplaying 区块，避免混入「即将上映」条目
+    start = page_html.find('id="nowplaying"')
+    end = page_html.find('id="upcoming"')
+    section = page_html[start:end] if start != -1 and end > start else page_html
+
+    tags = list(_ITEM_TAG_RE.finditer(section))
     movies: list[Movie] = []
-    for m in _LIST_ITEM_RE.finditer(page_html):
+    seen: set[str] = set()
+    for i, m in enumerate(tags):
         attrs = _attrs(m.group(0))
         subject_id = attrs.get("data-subject") or m.group("sid")
-        body = m.group("body")
+        if subject_id in seen:
+            continue
+        seen.add(subject_id)
+
+        # 正文截到相邻的 </li> 或下一条目，防止跨条目取到错误的图片
+        tail = section[m.end(): tags[i + 1].start() if i + 1 < len(tags) else len(section)]
+        body = tail.split("</li>", 1)[0]
         img = _IMG_SRC_RE.search(body)
 
         actors = [a.strip() for a in attrs.get("data-actors", "").split("/") if a.strip()]
@@ -118,38 +129,6 @@ def parse_nowplaying(page_html: str) -> list[Movie]:
                 region=attrs.get("data-region", "").strip(),
                 directors=directors,
                 actors=actors,
-            )
-        )
-    return movies
-
-
-# ---------------------------------------------------------------- 搜索建议
-
-def parse_suggest(payload: str) -> list[Movie]:
-    """解析 ``/j/subject_suggest`` 返回的 JSON，仅保留电影条目。"""
-    try:
-        data = json.loads(payload)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(data, list):
-        return []
-    movies: list[Movie] = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        if item.get("type") not in ("movie", "b", None):
-            continue
-        movie_id = str(item.get("id", ""))
-        if not movie_id:
-            continue
-        movies.append(
-            Movie(
-                id=movie_id,
-                title=str(item.get("title", "")).strip(),
-                poster_url=str(item.get("img", "")).replace("\\/", "/"),
-                url=str(item.get("url", "")).split("?")[0]
-                or f"https://movie.douban.com/subject/{movie_id}/",
-                year=str(item.get("year", "")).strip(),
             )
         )
     return movies

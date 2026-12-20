@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 from ..models.movie import City, Movie
 from ..utils import cache, constants
 from .detail_dialog import DetailDialog
-from .workers import CityListWorker, MovieListWorker, PosterWorker
+from .workers import CityListWorker, MovieListWorker, PosterWorker, release_worker
 
 MOVIE_ROLE = Qt.ItemDataRole.UserRole
 CITY_ROLE = Qt.ItemDataRole.UserRole
@@ -52,6 +52,8 @@ class MainWindow(QMainWindow):
         self._cities: list[City] = []
         self._workers: list[QThread] = []
         self._current_keyword = ""
+        # 当前城市完整热映片单（搜索时在此范围内过滤，而非全网搜索）
+        self._all_movies: list[Movie] = []
         # 城市切换差异高亮：记录上一城市片单与名称
         self._last_city_movie_ids: set[str] = set()
         self._last_city_movie_titles: dict[str, str] = {}
@@ -89,7 +91,7 @@ class MainWindow(QMainWindow):
         bar.addStretch(1)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("搜索电影，回车确认…")
+        self.search_edit.setPlaceholderText("搜索当前城市热映电影，回车确认…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setMaximumWidth(240)
         self.search_edit.returnPressed.connect(self._on_search)
@@ -122,7 +124,7 @@ class MainWindow(QMainWindow):
 
     def _track(self, worker: QThread) -> None:
         self._workers.append(worker)
-        # 注意：自定义信号可能携带参数，lambda 需吞掉信号实参
+        # QThread 内建 finished 信号（线程真正结束后才触发）负责清理
         worker.finished.connect(lambda *args, w=worker: self._untrack(w))
         worker.start()
 
@@ -149,7 +151,7 @@ class MainWindow(QMainWindow):
 
     def _load_cities(self) -> None:
         worker = CityListWorker(self)
-        worker.finished.connect(self._on_cities_loaded)
+        worker.succeeded.connect(self._on_cities_loaded)
         # 城市列表加载失败不阻塞主流程：保留默认城市即可
         worker.failed.connect(lambda _msg: self._on_cities_loaded([]))
         self._track(worker)
@@ -213,6 +215,8 @@ class MainWindow(QMainWindow):
             if movie.poster_url:
                 worker = PosterWorker(movie.poster_url, self)
                 worker.loaded.connect(self._on_poster_loaded)
+                # 失败保持灰色占位图；并发信号量已避免触发豆瓣图床风控
+                worker.failed.connect(lambda _u: None)
                 self._track(worker)
 
         # 状态栏：数量 + 与上一城市的差异摘要
@@ -255,22 +259,35 @@ class MainWindow(QMainWindow):
         self._pending_city_diff = diff_with_prev
         self.setWindowTitle(f"{constants.APP_NAME} · {city.name} · 正在热映")
         self._set_busy(True, f"正在加载「{city.name}」热映电影…")
-        worker = MovieListWorker("nowplaying", city_id=city.id, parent=self)
-        worker.finished.connect(self._on_movies_loaded)
+        worker = MovieListWorker(city_id=city.id, parent=self)
+        worker.succeeded.connect(self._on_movies_loaded)
         worker.failed.connect(self._on_load_failed)
         self._track(worker)
 
     def _load_search(self, keyword: str) -> None:
+        """在当前城市热映片单内按片名过滤（不是全网搜索）。"""
+        if not self._all_movies:
+            self.statusBar().showMessage("片单尚未加载完成，请稍后再搜索")
+            return
+        keyword_lower = keyword.lower()
+        matched = [
+            m for m in self._all_movies
+            if keyword_lower in m.title.lower()
+            or any(keyword_lower in a.lower() for a in m.actors)
+            or any(keyword_lower in d.lower() for d in m.directors)
+        ]
         self._current_keyword = keyword
-        self.setWindowTitle(f"{constants.APP_NAME} · 搜索「{keyword}」")
-        self._set_busy(True, f"正在搜索「{keyword}」…")
-        worker = MovieListWorker("search", keyword=keyword, parent=self)
-        worker.finished.connect(self._on_movies_loaded)
-        worker.failed.connect(self._on_load_failed)
-        self._track(worker)
+        self.setWindowTitle(f"{constants.APP_NAME} · {self._city.name} · 搜索「{keyword}」")
+        self._set_busy(False)
+        self._populate_movies(matched)
 
     def _on_movies_loaded(self, movies: list[Movie]) -> None:
         self._set_busy(False)
+        self._all_movies = movies
+        # 若搜索框仍有关键字，加载完自动过滤
+        if self._current_keyword:
+            self._load_search(self._current_keyword)
+            return
         self._populate_movies(movies)
 
     def _on_load_failed(self, message: str) -> None:
@@ -288,13 +305,11 @@ class MainWindow(QMainWindow):
             self._load_search(keyword)
         else:  # 清空搜索框后搜索 = 回到当前城市热映列表
             self._current_keyword = ""
-            self._load_nowplaying()
+            self._populate_movies(self._all_movies or [])
 
     def _on_refresh(self) -> None:
-        if self._current_keyword:
-            self._load_search(self._current_keyword)
-        else:
-            self._load_nowplaying()
+        self._current_keyword = self.search_edit.text().strip()
+        self._load_nowplaying()
 
     def _on_movie_clicked(self, item: QListWidgetItem) -> None:
         movie: Movie | None = item.data(MOVIE_ROLE)
@@ -304,7 +319,14 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- 关闭
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt 命名约定)
+        # 关键：绝不能 terminate() 正在运行的 QThread（会强杀 Python 执行栈导致闪退）。
+        # 做法：请求中断 → 短暂等待；仍未结束的线程脱离窗口（setParent(None)）挂到
+        # 全局登记表后台自跑，finished 后自行销毁，窗口立刻安全关闭。
         for worker in list(self._workers):
-            worker.terminate()
-            worker.wait(1000)
+            worker.requestInterruption()
+            if worker.wait(2000):
+                worker.deleteLater()
+            else:
+                release_worker(worker)
+        self._workers.clear()
         super().closeEvent(event)
